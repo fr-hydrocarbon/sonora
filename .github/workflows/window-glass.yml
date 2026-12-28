@@ -1,0 +1,114 @@
+# Throwaway: builds and checks feat/window-glass on the fork. Never part of a pull request.
+name: window-glass
+on:
+  push:
+    branches: [glass-check]
+permissions:
+  contents: read
+concurrency:
+  group: window-glass
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+  # feat/content-above-child-windows on fr-hydrocarbon/gpui
+  GPUI_REV: f096e6249b2e10cf2d172503d6696d61cc828b27
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux lint, os: ubuntu-22.04, task: lint }
+          - { name: linux test, os: ubuntu-22.04, task: test }
+          - { name: windows clippy, os: windows-latest, task: clippy }
+          - { name: windows test, os: windows-latest, task: test-ui-state }
+          - { name: windows exe, os: windows-latest, task: exe }
+          - { name: windows gpui, os: windows-latest, task: gpui }
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - name: rustfmt
+        if: matrix.task == 'lint'
+        run: cargo fmt --all --check 2>&1 | tee -a "$RUNNER_TEMP/out.log"
+      # As AGENTS.md says to try a change of gpui. A pull request never holds this patch.
+      - name: gpui
+        if: always()
+        run: |
+          git init -q vendor/gpui
+          git -C vendor/gpui fetch -q --depth 1 https://github.com/fr-hydrocarbon/gpui "$GPUI_REV"
+          git -C vendor/gpui checkout -q FETCH_HEAD
+          printf '\n[patch."https://github.com/sonorahq/gpui"]\ngpui = { path = "vendor/gpui/crates/gpui" }\ngpui_platform = { path = "vendor/gpui/crates/gpui_platform" }\n' >> Cargo.toml
+      - name: system dependencies
+        if: always() && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake libasound2-dev libfontconfig1-dev libfreetype-dev \
+            libx11-dev libxcb1-dev libxcursor-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libdbus-1-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: always()
+        with:
+          key: glass-${{ matrix.task }}
+          cache-on-failure: true
+      - name: clippy
+        if: always() && (matrix.task == 'lint' || matrix.task == 'clippy')
+        run: cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee -a "$RUNNER_TEMP/out.log"
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        if: matrix.task == 'test'
+        with:
+          tool: cargo-nextest
+      - name: tests
+        if: matrix.task == 'test'
+        run: >-
+          cargo nextest run --workspace --no-fail-fast
+          --config 'profile.dev.debug="line-tables-only"'
+          --config 'profile.dev.package.ui.opt-level=0'
+          --config 'profile.dev.package.views.opt-level=0'
+          --config 'profile.dev.package.engine.opt-level=0'
+          --config 'profile.dev.package.sound.opt-level=0'
+          2>&1 | tee -a "$RUNNER_TEMP/out.log"
+      - name: tests of ui and state
+        if: matrix.task == 'test-ui-state'
+        run: cargo test -p ui -p state --no-fail-fast 2>&1 | tee -a "$RUNNER_TEMP/out.log"
+      - name: gpui format
+        if: matrix.task == 'gpui'
+        working-directory: vendor/gpui
+        run: |
+          rustup toolchain install
+          cargo fmt -p gpui -p gpui_platform_windows -p gpui_renderer_d3d11 -- --check 2>&1 | tee -a "$RUNNER_TEMP/out.log"
+      - name: gpui tests
+        if: always() && matrix.task == 'gpui'
+        working-directory: vendor/gpui
+        run: cargo test -p gpui_renderer_d3d11 -p gpui_platform_windows --no-fail-fast 2>&1 | tee -a "$RUNNER_TEMP/out.log"
+      - name: gpui clippy
+        if: always() && matrix.task == 'gpui'
+        working-directory: vendor/gpui
+        run: cargo clippy -p gpui_renderer_d3d11 -p gpui_platform_windows --all-targets -- -D warnings 2>&1 | tee -a "$RUNNER_TEMP/out.log"
+      - name: build
+        if: matrix.task == 'exe'
+        run: >-
+          cargo build --release --package sonora
+          --config profile.release.lto=false
+          --config profile.release.package.music.codegen-units=16
+          --config profile.release.package.state.codegen-units=16
+          --config profile.release.package.views.codegen-units=16
+          2>&1 | tee -a "$RUNNER_TEMP/out.log"
+      - uses: actions/upload-artifact@v7
+        if: matrix.task == 'exe'
+        with:
+          name: sonora-glass
+          path: target/release/sonora.exe
+          if-no-files-found: error
+      - name: report
+        if: failure()
+        run: |
+          grep -E -A16 '^error|^Diff in|panicked at|^test .*FAILED|FAIL \[' "$RUNNER_TEMP/out.log" | head -c 24000 > "$RUNNER_TEMP/short.txt" || true
+          s=$(<"$RUNNER_TEMP/short.txt"); s=${s//'%'/'%25'}; s=${s//$'\r'/}; s=${s//$'\n'/'%0A'}
+          echo "::error title=log::$s"
